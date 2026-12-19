@@ -322,6 +322,17 @@ func TestReplayRedeliversWithSameWebhookID(t *testing.T) {
 	if !sink.WaitUnique(10, 10*time.Second) {
 		t.Fatal("initial delivery")
 	}
+	// The sink sees a request before the worker records it as succeeded, and
+	// replay skips in-flight deliveries, so wait for the queue to drain.
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		_, st := r.adminDo(t, "GET", "/admin/stats", nil)
+		if st["pending"].(float64) == 0 && st["inflight"].(float64) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("queue did not drain: %v", st)
+		}
+	}
 	code, out := r.adminDo(t, "POST", "/admin/replay", map[string]any{
 		"source": "stripe", "from": time.Now().Add(-time.Hour), "to": time.Now().Add(time.Hour),
 	})
