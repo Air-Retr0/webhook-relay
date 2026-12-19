@@ -1,0 +1,16 @@
+{
+  "attempts_after_first": 38,
+  "bad_signatures": 0,
+  "db_partitions": 3,
+  "drain_seconds": 29.54941779,
+  "duplicate_deliveries": 38,
+  "duplicate_rate_percent": 0.76,
+  "events_acknowledged": 5000,
+  "kill9_count": 7,
+  "lost": 0,
+  "relay_processes": 2,
+  "rows_not_succeeded": 0,
+  "send_seconds": 29.445094669,
+  "total_deliveries": 5038,
+  "unique_delivered": 5000
+}
