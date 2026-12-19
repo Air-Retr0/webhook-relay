@@ -2,44 +2,82 @@
 
 # webhook-relay
 
-**Never lose a webhook.** A self-hosted relay that stores every event before it says "got it".
+**Never lose a webhook.** A self-hosted relay that saves every event before it says "got it",<br/>
+then delivers it to your services with retries.
 
-![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL-queue-4169E1?logo=postgresql&logoColor=white)
-![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-traced-425CC7?logo=opentelemetry&logoColor=white)
-![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
+[![CI](https://github.com/Air-Retr0/webhook-relay/actions/workflows/ci.yml/badge.svg)](https://github.com/Air-Retr0/webhook-relay/actions/workflows/ci.yml)
+[![Go Report Card](https://goreportcard.com/badge/github.com/Air-Retr0/webhook-relay)](https://goreportcard.com/report/github.com/Air-Retr0/webhook-relay)
+![Go version](https://img.shields.io/github/go-mod/go-version/Air-Retr0/webhook-relay)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 **15,000 events · 19 `kill -9`s · 9 database partitions · 0 lost**
 
-[Quick start](#quick-start-docker-compose) · [Architecture](#architecture) · [Results](#measured-results)
+[Why](#why) · [Quick start](#quick-start) · [Features](#features) · [Architecture](#architecture) · [Results](#measured-results)
 
 </div>
 
 ---
 
-A self-hosted webhook relay in Go and PostgreSQL. It receives webhooks from providers like Stripe, Twilio and Shopify, verifies their signatures, stores each one durably **before** acknowledging it, and delivers it to one or more destinations with retries, so a crash or outage on either side never loses an event.
+## Why
 
-- **Verified intake** for Stripe, Twilio, Shopify and [Standard Webhooks](https://www.standardwebhooks.com), with timestamp replay windows and constant-time comparison.
+Stripe, Twilio and Shopify tell you about events by sending your server an HTTP request. If anything goes wrong on your side, events get lost or processed twice:
+
+- **Reply, then crash before saving?** The provider thinks you have the event. It's gone.
+- **Slow or down?** The provider retries, and you see the same event more than once.
+- **Do the work inside the request?** You time out, the provider retries, and you do it twice.
+
+webhook-relay sits in front of your services and follows the advice providers give but few apps implement: verify the signature, **save before acknowledging**, dedupe, then deliver from a queue. Delivery is at-least-once, and every delivery carries a stable `webhook-id`, so receivers can make it effectively-once.
+
+## Quick start
+
+```bash
+docker compose up -d --build
+./scripts/demo.sh
+```
+
+This starts Postgres, the relay (ingest on `:8080`, admin on `127.0.0.1:8081`), a test sink that **fails 20% of requests on purpose** so you can watch retries, Prometheus (`:9090`) and Jaeger (`:16686`). The demo registers a Stripe-style source, points it at the sink and sends 50 signed events, some of them duplicated the way providers retry.
+
+Then look around:
+
+```bash
+# queue depth by state
+curl -s -H "Authorization: Bearer dev-admin-token-change-me" localhost:8081/admin/stats
+
+# one event, with every delivery attempt
+curl -s -H "Authorization: Bearer dev-admin-token-change-me" localhost:8081/admin/events/<id>
+```
+
+Or open Jaeger and follow a single event from ingest to delivery.
+
+## Features
+
+**Reliability**
 - **Durable before ack:** the event and its deliveries are committed in one statement before the 2xx goes out.
-- **Idempotent:** provider retries are deduped by a unique constraint, safe across many ingest processes.
+- **Idempotent intake:** provider retries are deduped by a unique constraint, safe across many ingest processes.
 - **Postgres work queue:** `FOR UPDATE SKIP LOCKED` with leases, a reaper for crashed workers, and fencing tokens so stale workers can't overwrite results.
-- **Retries** with capped exponential backoff and full jitter, `Retry-After` support, and a 72-hour window.
+- **Retries** with capped exponential backoff and full jitter, `Retry-After` support and a 72-hour window.
 - **Fan-out** with per-destination concurrency caps and **circuit breakers**, so one bad endpoint can't starve the rest.
 - **Dead-letter queue** with redrive, and **replay** by time range.
-- **SSRF guard** that checks the resolved IP at dial time (blocks DNS rebinding and cloud metadata), no redirects.
-- **Signed outbound deliveries** (Standard Webhooks) with a stable `webhook-id` receivers can dedupe on.
+
+**Security**
+- **Verified intake** for Stripe, Twilio, Shopify and [Standard Webhooks](https://www.standardwebhooks.com), with replay windows and constant-time comparison.
+- **SSRF guard** that checks the resolved IP when connecting, which blocks DNS rebinding and cloud metadata. No redirects.
+- **Signed outbound deliveries** (Standard Webhooks) receivers can verify with any library.
 - **Secrets encrypted at rest** with AES-256-GCM.
+
+**Operations**
 - **Prometheus metrics** and **OpenTelemetry traces** linked from ingest to delivery.
-- Docker Compose stack, CI, race-detector tests, and a chaos test that `kill -9`s processes and partitions the database mid-traffic.
+- Run as one process or split ingest and workers to scale them separately.
+- Docker Compose stack, CI with the race detector, and a **chaos test** that `kill -9`s processes and partitions the database mid-traffic.
 
 ## Measured results
 
-From [`bench/README.md`](bench/README.md) (one shared 4 vCPU host running relay, Postgres, load generator and sink; durable commits on):
+From [`bench/README.md`](bench/README.md): one shared 4 vCPU host running the relay, Postgres, load generator and sink, with durable commits on.
 
 | | Result |
 |---|---|
 | Ingest throughput | 3,971 signed req/s, p99 70 ms (128 senders) |
-| Steady-state delivery | 2,512 events/s with end-to-end p99 189 ms (32 senders) |
+| Steady-state delivery | 2,512 events/s, end-to-end p99 189 ms (32 senders) |
 | Chaos (3 runs) | 15,000 acknowledged events, 19 `kill -9`s, 9 DB partitions: **0 lost**, 0.46 to 0.76% duplicates |
 | Test coverage | 76.8% of statements in `internal/` |
 
@@ -50,21 +88,12 @@ flowchart LR
     P["Stripe · Twilio · Shopify"] -->|HTTPS POST| I["<b>ingest</b> (stateless)<br/>verify · dedupe · 202"]
     I -->|"one statement:<br/>event + N deliveries"| DB[("<b>Postgres</b><br/>sources · destinations<br/>events · deliveries · attempts")]
     DB -->|"SKIP LOCKED lease<br/>(token, expiry)"| W["<b>worker pool</b><br/>per-dest cap · breaker · backoff + jitter<br/>fenced finish · DLQ · reaper"]
-    W -->|signed POST| D["destinations"]
+    W -->|signed POST| D["your services"]
 ```
 
 Alongside: a janitor (advisory-lock leader), Prometheus `/metrics` and OTLP traces.
 
-Ingest and workers run in one process by default (`RELAY_MODE=all`) or separately (`ingest`, `worker`) to scale independently. Workers on different machines coordinate only through row leases.
-
-## Quick start (Docker Compose)
-
-```bash
-docker compose up -d --build
-./scripts/demo.sh
-```
-
-That starts Postgres, the relay (ingest on `:8080`, admin on `127.0.0.1:8081`), a test sink that fails 20% of requests so you can watch retries, Prometheus (`:9090`) and Jaeger (`:16686`). The demo script creates a Stripe-style source, points it at the sink, and sends 50 signed events with some provider-style duplicates.
+Ingest and workers run in one process by default (`RELAY_MODE=all`) or separately (`ingest`, `worker`). Workers on different machines coordinate only through row leases.
 
 ## Running without Docker
 
