@@ -1,0 +1,26 @@
+# Example alerting rules. Load them by mounting this file into Prometheus.
+groups:
+  - name: webhook-relay
+    rules:
+      - alert: RelayDeadLettersGrowing
+        expr: increase(relay_delivery_attempts_total{outcome="dead"}[15m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: Deliveries are landing in the dead-letter queue
+      - alert: RelayBacklog
+        expr: relay_queue_depth{state="ready"} > 1000
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: Ready deliveries are piling up faster than workers drain them
+      - alert: RelayBreakerOpen
+        expr: max by (destination) (relay_breaker_state) == 1
+        for: 10m
+        labels: { severity: info }
+        annotations:
+          summary: "Destination {{ $labels.destination }} has been failing for 10 minutes"
+      - alert: RelayIngestErrors
+        expr: sum(rate(relay_ingest_requests_total{outcome="error"}[5m])) > 0.1
+        labels: { severity: critical }
+        annotations:
+          summary: Ingest is returning 503s (database unavailable?)

@@ -1,0 +1,7 @@
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: relay
+    static_configs:
+      - targets: ["relay:8081"]
+rule_files: ["/etc/prometheus/alerts.yml"]

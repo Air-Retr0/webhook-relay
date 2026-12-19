@@ -1,0 +1,79 @@
+# Local stack: Postgres, the relay, a test receiver, Prometheus and Jaeger.
+#   docker compose up --build
+#   ./scripts/demo.sh
+# Relay ingest :8080, admin :8081, sink :9000, Prometheus :9090, Jaeger UI :16686
+#
+# The secrets below are for local development only.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: relay
+      POSTGRES_PASSWORD: relay
+      POSTGRES_DB: relay
+    ports: ["127.0.0.1:5433:5432"] # 5433 avoids clashing with a local Postgres
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U relay"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    volumes: [pgdata:/var/lib/postgresql/data]
+    networks: [relaynet]
+
+  relay:
+    build: .
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      RELAY_DATABASE_URL: postgres://relay:relay@postgres:5432/relay?sslmode=disable
+      RELAY_ENCRYPTION_KEY: ${RELAY_ENCRYPTION_KEY:-ZGV2LW9ubHkta2V5LWRvLW5vdC11c2UtaW4tcHJvZCE=}
+      RELAY_ADMIN_TOKEN: ${RELAY_ADMIN_TOKEN:-dev-admin-token-change-me}
+      RELAY_LISTEN: ":8080"
+      RELAY_ADMIN_LISTEN: ":8081" # inside the container; only published to localhost below
+      RELAY_PUBLIC_URL: http://localhost:8080
+      # The sink lives on the compose network, which the SSRF guard blocks by
+      # default. Allow just this subnet, and plain http, for local dev only.
+      RELAY_SSRF_ALLOW_CIDRS: 172.28.0.0/16
+      RELAY_ALLOW_HTTP: "true"
+      RELAY_RETRY_BASE: 1s
+      RELAY_RETRY_CAP: 30s
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      OTEL_SERVICE_NAME: webhook-relay
+    ports:
+      - "8080:8080"
+      - "127.0.0.1:8081:8081"
+    networks: [relaynet]
+
+  sink:
+    build: .
+    entrypoint: ["/usr/local/bin/sink"]
+    command: []
+    environment:
+      SINK_LISTEN: ":9000"
+      SINK_FAIL_RATE: ${SINK_FAIL_RATE:-0.2}  # fail 20% so you can watch retries
+    ports: ["9000:9000"]
+    networks: [relaynet]
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/alerts.yml:/etc/prometheus/alerts.yml:ro
+    ports: ["9090:9090"]
+    networks: [relaynet]
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.72.0
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports: ["16686:16686"]
+    networks: [relaynet]
+
+volumes:
+  pgdata:
+
+networks:
+  relaynet:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
